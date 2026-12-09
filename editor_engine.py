@@ -29,7 +29,9 @@ def get_ram_mb() -> int:
     return 512
 
 def probe_video(path: str) -> dict:
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", path], capture_output=True, text=True, check=True)
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", path], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"Video o'qilmadi (ffprobe): {r.stderr[-200:]}")
     d = json.loads(r.stdout)
     dur, w, h, has_audio = float(d["format"].get("duration", 0)), 1920, 1080, False
     for s in d.get("streams", []):
@@ -72,6 +74,9 @@ def _ass_time(sec: float) -> str:
     sec = max(0.0, sec)
     return f"{int(sec // 3600)}:{int((sec % 3600) // 60):02d}:{sec % 60:05.2f}"
 
+def _clean_ass(txt: str) -> str:
+    return str(txt or "").replace("{", "(").replace("}", ")").replace("\n", " ").strip()
+
 def build_ass_file(ass_path: str, subs: list[dict], mood: str, has_channel: bool,
                    hook_title: str, template: str, comment_bait: str, cold_len: float, main_dur: float, total_dur: float):
     st = SUB_STYLES.get(mood, SUB_STYLES["tension"])
@@ -91,19 +96,19 @@ Style: Bait,Montserrat,46,&H0000D4FF,&H00FFFFFF,&H00000000,&HC0000000,1,0,0,0,10
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"""]
     if hook_title and template == "full":
-        lines.append(f"Dialogue: 2,{_ass_time(0.05)},{_ass_time(5.2)},Hook,,0,0,0,,{{\\fad(120,250)\\t(0,220,\\fscx108\\fscy108)\\t(220,450,\\fscx100\\fscy100)}}{hook_title.upper().replace(chr(10), ' ')}")
+        lines.append(f"Dialogue: 2,{_ass_time(0.05)},{_ass_time(5.2)},Hook,,0,0,0,,{{\\fad(120,250)\\t(0,220,\\fscx108\\fscy108)\\t(220,450,\\fscx100\\fscy100)}}{_clean_ass(hook_title).upper()}")
     sub_limit = max(cold_len + 1.0, main_dur - 3.1)
     for item in subs:
         s, e = item["s"] + cold_len, item["e"] + cold_len
         if s >= sub_limit: continue
         e = min(e, sub_limit)
-        words = item["t"].upper().split()
+        words = _clean_ass(item["t"]).upper().split()
         if not words: continue
         per_w = max(5, int((e - s) * 100) // len(words))
         k_txt = "".join("{\\kf" + str(per_w) + "}" + w + " " for w in words).strip()
         lines.append(f"Dialogue: 1,{_ass_time(s)},{_ass_time(e)},Kara,,0,0,0,,{k_txt}")
     if comment_bait and total_dur > 5:
-        lines.append(f"Dialogue: 2,{_ass_time(max(3.0, total_dur - 2.9))},{_ass_time(total_dur)},Bait,,0,0,0,,{{\\fad(200,150)}}{comment_bait}")
+        lines.append(f"Dialogue: 2,{_ass_time(max(3.0, total_dur - 2.9))},{_ass_time(total_dur)},Bait,,0,0,0,,{{\\fad(200,150)}}{_clean_ass(comment_bait)}")
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
@@ -177,7 +182,6 @@ def make_cover_jpg(video_path: str, cover_path: str, seek_sec: float, title: str
 def render_pro_reel(src_video: str, out_mp4: str, cover_jpg: str, work_dir: str, info: dict, clip_spec: dict, music_info: dict | None, opts: dict):
     ram_mb = get_ram_mb()
     src_w, dur, has_audio = info["width"], info["duration"], info["has_audio"]
-    # 512 MB RAM serverda OOM bo'lmasligi uchun xavfsiz rejim; >= 900 MB bo'lsa haqiqiy 4K ham ishlaydi!
     want_4k = opts.get("quality") == "4k" and (src_w >= 2160 or info["height"] >= 2160) and ram_mb >= 850
     OW, OH = (2160, 3840) if want_4k else (1080, 1920)
     CRF = "18" if want_4k else "20"
@@ -207,22 +211,24 @@ def render_pro_reel(src_video: str, out_mp4: str, cover_jpg: str, work_dir: str,
     generate_studio_sfx(sfx_path, total_dur, [{"t": 0.0, "kind": "boom", "g": 1.0}, {"t": max(0.2, cold_len - 0.3), "kind": "whoosh", "g": 0.9}, {"t": total_video_dur, "kind": "boom", "g": 0.85}])
 
     low_src = src_w < 1080 or opts.get("enhance", True)
-    enh_f = "hqdn3d=1.4:1.4:5:5,cas=0.45,eq=contrast=1.06:saturation=1.12:gamma=1.02," if low_src else "eq=contrast=1.03:saturation=1.06,"
+    enh_f = "hqdn3d=1.4:1.4:5:5,unsharp=5:5:0.75:3:3:0.0,eq=contrast=1.06:saturation=1.12:gamma=1.02," if low_src else "eq=contrast=1.03:saturation=1.06,"
     grain_f = "noise=alls=2:allf=t+u"
 
     if template == "full":
-        fg_crop = f"crop='min(iw,ih*9/16)':'ih':'clamp((iw-ow)*{cx_ratio:.3f},0,iw-ow)':0,scale={OW}:{OH}:flags=lanczos"
+        box_h = OH
+        fg_crop = f"crop='min(iw,ih*9/16)':'ih':'clip((iw-ow)*{cx_ratio:.3f},0,iw-ow)':0,scale={OW}:{box_h}:flags=lanczos"
         compose = "[vmain]null[vcomp]"
     elif template == "ambient":
         box_h = int(OH * 0.56) // 2 * 2
-        fg_crop = f"crop='min(iw,ih*{OW}/{box_h})':'ih':'clamp((iw-ow)*{cx_ratio:.3f},0,iw-ow)':0,scale={OW}:{box_h}:flags=lanczos"
+        fg_crop = f"crop='min(iw,ih*{OW}/{box_h})':'ih':'clip((iw-ow)*{cx_ratio:.3f},0,iw-ow)':0,scale={OW}:{box_h}:flags=lanczos"
         compose = f"[vmain]split=2[vbg_in][vfg_in];[vbg_in]scale={OW}:{OH}:force_original_aspect_ratio=increase,crop={OW}:{OH},gblur=sigma=24,eq=brightness=-0.18[vbg];[vbg][vfg_in]overlay=0:(H-h)/2-20[vcomp]"
     else:
         box_h = (int(OH * 0.45) if template == "cinema" else int(OH * 0.58)) // 2 * 2
-        fg_crop = f"crop='min(iw,ih*{OW}/{box_h})':'ih':'clamp((iw-ow)*{cx_ratio:.3f},0,iw-ow)':0,scale={OW}:{box_h}:flags=lanczos"
+        fg_crop = f"crop='min(iw,ih*{OW}/{box_h})':'ih':'clip((iw-ow)*{cx_ratio:.3f},0,iw-ow)':0,scale={OW}:{box_h}:flags=lanczos"
         compose = f"[vmain]pad={OW}:{OH}:0:(oh-ih)/2-20:black[vcomp]"
 
-    dyn_zoom = "scale=iw*1.04:ih*1.04,crop=iw/1.04:ih/1.04:'(iw-ow)/2+sin(t*1.2)*8':'(ih-oh)/2+cos(t*0.9)*6'"
+    cold_zoom = f"scale=trunc(iw*1.12/2)*2:trunc(ih*1.12/2)*2,crop={OW}:{box_h}:'(iw-ow)/2':'(ih-oh)/2'"
+    dyn_zoom = f"scale=trunc(iw*1.04/2)*2:trunc(ih*1.04/2)*2,crop={OW}:{box_h}:'(iw-ow)/2+sin(t*1.2)*8':'(ih-oh)/2+cos(t*0.9)*6'"
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-threads", ff_threads,
         "-ss", f"{cold_a:.3f}", "-t", f"{cold_len:.3f}", "-i", src_video,
@@ -238,11 +244,11 @@ def render_pro_reel(src_video: str, out_mp4: str, cover_jpg: str, work_dir: str,
 
     prog_h = 8 if OW == 1080 else 16
     fc = [
-        f"[0:v]fps=30,{fg_crop},scale=iw*1.12:ih*1.12,crop=iw/1.12:ih/1.12,fade=t=out:st={max(0.1, cold_len-0.15):.2f}:d=0.15:color=white,setsar=1[vcold]",
+        f"[0:v]fps=30,{fg_crop},{cold_zoom},fade=t=out:st={max(0.1, cold_len-0.15):.2f}:d=0.15:color=white,setsar=1[vcold]",
         f"[1:v]fps=30,{fg_crop},{dyn_zoom},fade=t=in:st=0:d=0.18:color=white,setsar=1[vbody]",
         f"[vcold][vbody]concat=n=2:v=1:a=0,{enh_f}{grain_f}[vmain]",
         compose,
-        f"[vcomp]tpad=stop_mode=clone:stop_duration={end_card_dur}[vpad];[2:v]scale={OW}:{OH}[ov];[vpad][ov]overlay=0:0:shortest=1[vov];[vov]ass=subs.ass:fontsdir={FONT_DIR}[vsub];[vsub]drawbox=x=0:y={OH-prog_h}:w='iw*min(1,t/{total_dur:.2f})':h={prog_h}:color=#ff1f2d:t=fill[vout]"
+        f"[vcomp]tpad=stop_mode=clone:stop_duration={end_card_dur}[vpad];[2:v]scale={OW}:{OH}[ov];[vpad][ov]overlay=0:0:shortest=1[vov];[vov]ass=subs.ass:fontsdir={FONT_DIR}[vsub];color=c=0xff1f2d:s={OW}x{prog_h}:r=30[pbar];[vsub][pbar]overlay=x='-W*(1-min(1,t/{total_dur:.2f}))':y={OH-prog_h}:shortest=1[vout]"
     ]
 
     a_mix = []
@@ -266,5 +272,7 @@ def render_pro_reel(src_video: str, out_mp4: str, cover_jpg: str, work_dir: str,
         fc.append(f"{a_mix[0]}atrim=0:{total_dur:.2f},loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
 
     cmd += ["-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", CRF, "-profile:v", "high", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-map_metadata", "-1", out_mp4]
-    subprocess.run(cmd, cwd=work_dir, check=True)
+    res = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg xato: {res.stderr[-350:]}")
     make_cover_jpg(src_video, cover_jpg, peak, title, code)
