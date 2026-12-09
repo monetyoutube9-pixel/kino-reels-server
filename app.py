@@ -1,4 +1,4 @@
-import os, uuid, time, shutil, asyncio, subprocess, hmac, hashlib
+import os, uuid, time, shutil, asyncio, subprocess, hmac, hashlib, json
 from fastapi import FastAPI, UploadFile, File, Request, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,12 +15,21 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 DATA_DIR = "/app/data"
 UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
 OUTPUTS_DIR = os.path.join(DATA_DIR, "outputs")
+JOBS_DIR = os.path.join(DATA_DIR, "jobs")
 os.makedirs(UPLOADS_DIR, exist_ok=True); os.makedirs(OUTPUTS_DIR, exist_ok=True)
+os.makedirs(JOBS_DIR, exist_ok=True)
 
 WORKER_SECRET = os.getenv("WORKER_SECRET", "change-me-secret")
 PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
 JOBS: dict[str, dict] = {}
 JOB_QUEUE: asyncio.Queue = asyncio.Queue()
+
+def save_job(j: dict):
+    try:
+        with open(os.path.join(JOBS_DIR, f"{j['job_id']}.json"), "w") as f:
+            f.write(json.dumps({k: v for k, v in j.items() if k not in ("opts", "_event")}))
+    except Exception as e:
+        print(f"[JOB] save_job xato: {e}", flush=True)
 
 def verify_sig(uid: str, ts: str, sig: str) -> bool:
     if not sig or not ts: return False
@@ -103,6 +112,7 @@ async def jobs_start(request: Request):
     if not verify_sig(uid, str(b.get("ts", "")), str(b.get("sig", ""))): raise HTTPException(401)
     job_id = str(b.get("job_id") or uuid.uuid4().hex[:12])
     JOBS[job_id] = {"job_id": job_id, "uid": int(uid), "status": "queued", "step": "Navbatda...", "progress": 2, "title_choices": [], "chosen_titles": None, "results": [], "error": None, "opts": b, "_event": asyncio.Event()}
+    save_job(JOBS[job_id])
     await JOB_QUEUE.put(job_id)
     return {"ok": True, "job_id": job_id}
 
@@ -117,7 +127,13 @@ async def confirm_titles(job_id: str, request: Request):
 @app.get("/jobs/{job_id}")
 def job_status(job_id: str):
     j = JOBS.get(job_id)
-    if not j: raise HTTPException(404)
+    if not j:
+        p = os.path.join(JOBS_DIR, f"{os.path.basename(job_id)}.json")
+        if os.path.exists(p):
+            try:
+                with open(p) as f: return json.loads(f.read())
+            except Exception: pass
+        raise HTTPException(404)
     return {k: v for k, v in j.items() if k not in ("opts", "_event")}
 
 @app.get("/files/{job_id}/{filename}")
@@ -141,7 +157,10 @@ async def queue_worker():
         job_id = await JOB_QUEUE.get()
         try: await process_job(job_id)
         except Exception as e:
-            if job_id in JOBS: JOBS[job_id]["status"], JOBS[job_id]["error"] = "error", str(e)[:300]
+            if job_id in JOBS:
+                JOBS[job_id]["status"], JOBS[job_id]["error"] = "error", str(e)[:300]
+                print(f"[JOB {job_id}] XATO: {str(e)[:300]}", flush=True)
+                save_job(JOBS[job_id])
         finally: JOB_QUEUE.task_done()
 
 async def process_job(job_id: str):
@@ -150,7 +169,10 @@ async def process_job(job_id: str):
     work_dir = os.path.join(OUTPUTS_DIR, job_id)
     os.makedirs(work_dir, exist_ok=True)
     src_path, cleanup_src = None, False
-    def upd(step: str, prog: int, st="running"): job["status"], job["step"], job["progress"] = st, step, prog
+    def upd(step: str, prog: int, st="running"):
+        job["status"], job["step"], job["progress"] = st, step, prog
+        print(f"[JOB {job_id}] {step}", flush=True)
+        save_job(job)
     try:
         if opts.get("upload_id"):
             matches = [f for f in os.listdir(UPLOADS_DIR) if f.startswith(opts["upload_id"])]
@@ -170,17 +192,24 @@ async def process_job(job_id: str):
         want, clip_len = max(1, min(15, int(opts.get("count", 3)))), int(opts.get("length", 45))
 
         upd("🤖 AI kinoni tomosha qilmoqda...", 22)
-        chunk_sec, scan_tasks = 600.0, []
-        for i in range(min(15, max(1, int((dur + chunk_sec - 1) // chunk_sec)))):
-            a, ln = i * chunk_sec, min(chunk_sec, dur - i * chunk_sec)
-            if ln < 8: continue
-            sc = os.path.join(work_dir, f"scan_{i}.mp4")
-            subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-skip_frame:v", "nokey", "-ss", f"{a:.1f}", "-t", f"{ln:.1f}", "-i", src_path, "-vf", "scale=-2:144,fps=1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "36", "-c:a", "aac", "-b:a", "24k", "-ac", "1", "-ar", "16000", sc], check=False)
-            if os.path.exists(sc) and os.path.getsize(sc) > 1000:
+        chunk_sec = 600.0
+        scan_sem = asyncio.Semaphore(2)
+
+        async def scan_one(a: float, ln: float, i: int):
+            async with scan_sem:
+                sc = os.path.join(work_dir, f"scan_{i}.mp4")
+                await asyncio.to_thread(subprocess.run, ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-skip_frame:v", "nokey", "-ss", f"{a:.1f}", "-t", f"{ln:.1f}", "-i", src_path, "-vf", "scale=-2:144,fps=1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "36", "-c:a", "aac", "-b:a", "24k", "-ac", "1", "-ar", "16000", sc], check=False)
+                if not (os.path.exists(sc) and os.path.getsize(sc) > 1000): return None
                 with open(sc, "rb") as f: b = f.read()
                 try: os.remove(sc)
                 except Exception: pass
-                scan_tasks.append(scan_movie_chunk(b, a, ln))
+                return await scan_movie_chunk(b, a, ln)
+
+        scan_tasks = []
+        for i in range(min(15, max(1, int((dur + chunk_sec - 1) // chunk_sec)))):
+            a, ln = i * chunk_sec, min(chunk_sec, dur - i * chunk_sec)
+            if ln < 8: continue
+            scan_tasks.append(scan_one(a, ln, i))
 
         moments, ads, credits = [], [], dur
         for sr in await asyncio.gather(*scan_tasks, return_exceptions=True):
@@ -215,7 +244,7 @@ async def process_job(job_id: str):
             if len(final_clips) >= want: break
             ln = c["e"] - c["s"]
             p_mp4 = os.path.join(work_dir, f"cand_{idx}.mp4")
-            subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{c['s']:.2f}", "-t", f"{ln:.2f}", "-i", src_path, "-vf", "scale=-2:240,fps=1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32", "-c:a", "aac", "-b:a", "48k", "-ac", "1", "-ar", "22050", p_mp4], check=False)
+            await asyncio.to_thread(subprocess.run, ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{c['s']:.2f}", "-t", f"{ln:.2f}", "-i", src_path, "-vf", "scale=-2:240,fps=1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32", "-c:a", "aac", "-b:a", "48k", "-ac", "1", "-ar", "22050", p_mp4], check=False)
             det = None
             if os.path.exists(p_mp4):
                 with open(p_mp4, "rb") as f: det = await analyze_clip_details(f.read(), int(ln))
@@ -265,6 +294,7 @@ async def process_job(job_id: str):
                 async with httpx.AsyncClient(timeout=20.0) as hc:
                     await hc.post(f"{worker_origin}/internal/reel-ready", headers={"x-worker-secret": WORKER_SECRET}, json={"uid": uid, "code": code, "to_ig": to_ig, "ig_caption": f"🎬 Kino kodi: {code}\n{clip['comment_bait']}", "video_url": v_url, "cover_url": c_url})
             except Exception: pass
+            print(f"[JOB {job_id}] Reels {i+1} tayyor (yuborildi={sent})", flush=True)
             job["results"].append({"index": i + 1, "title": clip["title"], "video_url": v_url, "cover_url": c_url, "sent": sent, "how": how, "music": mus["title"] if mus else "Kinoning o'z ovozi"})
 
         upd(f"✅ Tayyor! {len(final_clips)} ta Reels chatga yuborildi", 100, st="done")
