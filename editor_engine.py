@@ -20,11 +20,15 @@ SUB_STYLES = {
 }
 
 def get_ram_mb() -> int:
+    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            v = open(p).read().strip()
+            if v.isdigit() and int(v) < 10**12:
+                return max(256, int(v) // (1024 * 1024))
+        except Exception: pass
     try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) // 1024
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemTotal:"): return int(line.split()[1]) // 1024
     except Exception: pass
     return 512
 
@@ -185,7 +189,7 @@ def render_pro_reel(src_video: str, out_mp4: str, cover_jpg: str, work_dir: str,
     want_4k = opts.get("quality") == "4k" and (src_w >= 2160 or info["height"] >= 2160) and ram_mb >= 850
     OW, OH = (2160, 3840) if want_4k else (1080, 1920)
     CRF = "18" if want_4k else "20"
-    ff_threads = "1" if ram_mb < 800 else "2"
+    ff_threads = "1" if ram_mb < 1500 else "2"
 
     start = max(0.0, float(clip_spec["start"]))
     end = min(dur, start + max(20.0, float(opts.get("length", 45)) - 4.0))
@@ -221,7 +225,7 @@ def render_pro_reel(src_video: str, out_mp4: str, cover_jpg: str, work_dir: str,
     elif template == "ambient":
         box_h = int(OH * 0.56) // 2 * 2
         fg_crop = f"crop='min(iw,ih*{OW}/{box_h})':'ih':'clip((iw-ow)*{cx_ratio:.3f},0,iw-ow)':0,scale={OW}:{box_h}:flags=lanczos"
-        compose = f"[vmain]split=2[vbg_in][vfg_in];[vbg_in]scale={OW}:{OH}:force_original_aspect_ratio=increase,crop={OW}:{OH},gblur=sigma=24,eq=brightness=-0.18[vbg];[vbg][vfg_in]overlay=0:(H-h)/2-20[vcomp]"
+        compose = f"[vmain]split=2[vbg_in][vfg_in];[vbg_in]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=sigma=8,eq=brightness=-0.18,scale={OW}:{OH}:flags=bilinear[vbg];[vbg][vfg_in]overlay=0:(H-h)/2-20[vcomp]"
     else:
         box_h = (int(OH * 0.45) if template == "cinema" else int(OH * 0.58)) // 2 * 2
         fg_crop = f"crop='min(iw,ih*{OW}/{box_h})':'ih':'clip((iw-ow)*{cx_ratio:.3f},0,iw-ow)':0,scale={OW}:{box_h}:flags=lanczos"
