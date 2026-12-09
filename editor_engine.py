@@ -100,7 +100,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
         words = item["t"].upper().split()
         if not words: continue
         per_w = max(5, int((e - s) * 100) // len(words))
-        lines.append(f"Dialogue: 1,{_ass_time(s)},{_ass_time(e)},Kara,,0,0,0,,{''.join(f'{{\\kf{per_w}}}{w} ' for w in words).strip()}")
+        k_txt = "".join("{\\kf" + str(per_w) + "}" + w + " " for w in words).strip()
+        lines.append(f"Dialogue: 1,{_ass_time(s)},{_ass_time(e)},Kara,,0,0,0,,{k_txt}")
     if comment_bait and total_dur > 5:
         lines.append(f"Dialogue: 2,{_ass_time(max(3.0, total_dur - 2.9))},{_ass_time(total_dur)},Bait,,0,0,0,,{{\\fad(200,150)}}{comment_bait}")
     with open(ass_path, "w", encoding="utf-8") as f:
